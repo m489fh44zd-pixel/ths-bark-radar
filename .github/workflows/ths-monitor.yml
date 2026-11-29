@@ -73,10 +73,9 @@ jobs:
               browser.close()
 
           # 读取动态总数
-          match = re.search(r"动态\\s*(\\d+)\\s*条", page_text)
-          if not match:
-              match = re.search(r"动态\\s*(\\d+)", page_text)
-
+          match = re.search(r"动态\s*(\d+)\s*条", page_text)
+if not match:
+    match = re.search(r"动态\s*(\d+)", page_text)
           if not match:
               raise Exception("无法识别主页动态总数")
 
