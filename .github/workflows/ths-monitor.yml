@@ -21,7 +21,7 @@ jobs:
           python3 -m pip install playwright
           python3 -m playwright install chromium --with-deps
 
-      - name: Monitor new non-pinned posts
+      - name: Detect new posts and send Bark
         env:
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
         run: |
@@ -40,59 +40,59 @@ jobs:
               page.goto(url, wait_until="domcontentloaded", timeout=60000)
               page.wait_for_timeout(10000)
 
-              text = page.locator("body").inner_text()
+              page_text = page.locator("body").inner_text()
 
-              count_match = re.search(r"动态\s*(\d+)\s*条", text)
-              if not count_match:
-                  browser.close()
-                  raise Exception("未找到主页动态总数")
-
-              count = int(count_match.group(1))
-
-              # 从动态链接附近提取动态文字区块
+              # 提取动态卡片文字，过滤置顶卡片
               posts = page.evaluate("""() => {
                 const anchors = [...document.querySelectorAll('a[href]')]
                   .filter(a => a.href.includes('discussDetail'));
 
-                const results = [];
+                const result = [];
                 for (const a of anchors) {
                   let node = a;
                   let chosen = null;
 
-                  for (let i = 0; i < 6 && node; i++) {
+                  // 逐层寻找包含完整动态文字的卡片
+                  for (let i = 0; i < 8 && node; i++) {
                     const t = (node.innerText || '').trim();
-                    if (t.length >= 40 && t.length <= 2500) {
+                    if (t.length >= 40 && t.length <= 3000) {
                       chosen = t;
                       break;
                     }
                     node = node.parentElement;
                   }
 
-                  if (chosen) results.push(chosen);
+                  if (chosen && !chosen.includes('置顶')) {
+                    result.push(chosen);
+                  }
                 }
 
-                return [...new Set(results)];
+                return [...new Set(result)];
               }""")
 
               browser.close()
 
+          # 读取动态总数
+          match = re.search(r"动态\\s*(\\d+)\\s*条", page_text)
+          if not match:
+              match = re.search(r"动态\\s*(\\d+)", page_text)
+
+          if not match:
+              raise Exception("无法识别主页动态总数")
+
+          count = int(match.group(1))
+          posts = [p.strip() for p in posts if p.strip()]
+
           print("当前动态总数:", count)
-          print("读取到动态区块:", len(posts))
-
-          # 排除置顶内容
-          non_pinned = [
-              p for p in posts
-              if "置顶" not in p
-          ]
-
-          print("非置顶区块数量:", len(non_pinned))
+          print("读取到非置顶动态区块:", len(posts))
 
           state_file = "last_dynamic_count.txt"
 
+          # 首次运行：建立基准
           if not os.path.exists(state_file):
               with open(state_file, "w") as f:
                   f.write(str(count))
-              print("首次运行：建立动态数基准，不发送通知")
+              print("首次运行：已记录动态数量，不发送通知")
 
           else:
               with open(state_file, "r") as f:
@@ -102,23 +102,24 @@ jobs:
 
               if count > old_count:
                   added = count - old_count
-                  print("新增动态数量:", added)
+                  print("检测到新增动态数量:", added)
 
-                  if not non_pinned:
-                      raise Exception("动态总数增加，但未读取到非置顶动态正文")
+                  if not posts:
+                      raise Exception("动态数量增加，但未抓取到非置顶正文")
 
-                  # 选择最新的非置顶动态
-                  selected = non_pinned[:added]
+                  # 页面列表按最新动态优先，选取新增数量对应的动态
+                  selected = posts[:added]
 
                   key = os.environ.get("BARK_DEVICE_KEY")
                   if not key:
-                      raise Exception("BARK_DEVICE_KEY未设置")
+                      raise Exception("缺少 BARK_DEVICE_KEY")
 
-                  body = "\n\n---\n\n".join(selected)
+                  # Bark直接显示动态正文
+                  body = "\\n\\n---\\n\\n".join(selected)
 
                   payload = {
                       "device_key": key,
-                      "title": "重生之散户一哥新增动态",
+                      "title": "重生之散户一哥最新动态",
                       "body": body[:4000],
                       "url": url
                   }
@@ -134,16 +135,17 @@ jobs:
                       print("Bark推送状态:", response.status)
                       print(response.read().decode("utf-8", errors="replace"))
 
+                  # 推送成功后才更新计数
                   with open(state_file, "w") as f:
                       f.write(str(count))
 
-                  print("已记录最新动态总数")
+                  print("已发送动态正文并保存最新动态数量")
 
               elif count == old_count:
-                  print("动态总数没有增加，不推送")
+                  print("动态数量未增加，不推送")
 
               else:
-                  print("动态总数减少，重新记录基准")
+                  print("动态总数减少，更新基准")
                   with open(state_file, "w") as f:
                       f.write(str(count))
           PY
