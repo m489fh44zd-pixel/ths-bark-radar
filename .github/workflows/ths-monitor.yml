@@ -1,4 +1,3 @@
-
 name: Tonghuashun Blogger Monitor
 
 on:
@@ -22,89 +21,59 @@ jobs:
           python3 -m pip install playwright
           python3 -m playwright install chromium --with-deps
 
-      - name: Read webpage text and extract ID
+      - name: Monitor blogger webpage text
         env:
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
         run: |
           python3 - <<'PY'
           import os
-          import re
           import json
+          import hashlib
           import urllib.request
-          from urllib.parse import urlparse, parse_qs
           from playwright.sync_api import sync_playwright
 
           url = "https://t.10jqka.com.cn/lgt/community/personal-homepage.html?user_code=1179giyc4jr06d6785e69e&client_userid=vB5Um&back_source=hyperlink&share_hxapp=isc&fontzoom=no"
+
+          print("正在打开博主主页...")
 
           with sync_playwright() as p:
               browser = p.chromium.launch(headless=True)
               page = browser.new_page()
               page.goto(url, wait_until="domcontentloaded", timeout=60000)
-              page.wait_for_timeout(15000)
-
-              # 直接读取网页可见文字
+              page.wait_for_timeout(8000)
               text = page.locator("body").inner_text()
-
-              # 直接读取网页中的动态链接
-              links = page.locator("a").evaluate_all(
-                  "(els) => els.map(a => a.href)"
-              )
-
               browser.close()
 
+          text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+
+          if not text:
+              raise Exception("网页没有读取到文字")
+
           print("网页文字读取成功")
-          print(text[:3000])
+          print(text[:1500])
 
-          ids = []
+          snapshot_file = "last_snapshot.txt"
 
-          # 从动态链接中提取 contentId
-          for link in links:
-              if "discussDetail" not in link:
-                  continue
-
-              query = parse_qs(urlparse(link).query)
-
-              for key, values in query.items():
-                  if key.lower() == "contentid":
-                      ids.extend(values)
-
-          # 从网页文字中提取 contentId
-          pattern = r'contentId["\']?\s*[:=]\s*["\']?([A-Za-z0-9_-]{12,})'
-
-          ids.extend(re.findall(pattern, text, re.I))
-
-          # 去重
-          ids = list(dict.fromkeys(ids))
-
-          print("找到动态ID数量:", len(ids))
-
-          if not ids:
-              print("网页中没有找到动态ID")
-              print("动态链接如下:")
-              for link in links[:50]:
-                  print(link)
-              raise Exception("未找到网页动态ID")
-
-          latest = ids[0]
-          print("最新动态ID:", latest)
-
-          state_file = "last_post_id.txt"
-
-          if not os.path.exists(state_file):
-              with open(state_file, "w") as f:
-                  f.write(latest)
-              print("首次运行，记录当前动态，不发送通知")
-
+          if not os.path.exists(snapshot_file):
+              with open(snapshot_file, "w", encoding="utf-8") as f:
+                  f.write(text)
+              print("首次运行：已保存网页内容基准，不发送通知")
           else:
-              with open(state_file) as f:
-                  old = f.read().strip()
+              with open(snapshot_file, "r", encoding="utf-8") as f:
+                  old_text = f.read()
 
-              if latest != old:
+              if text != old_text:
+                  print("检测到网页文字发生变化")
+
+                  key = os.environ.get("BARK_DEVICE_KEY", "")
+                  if not key:
+                      raise Exception("没有配置BARK_DEVICE_KEY")
+
                   payload = {
-                      "device_key": os.environ["BARK_DEVICE_KEY"],
+                      "device_key": key,
                       "title": "同花顺博主更新提醒",
-                      "body": "重生之散户一哥发布了新动态，请及时查看。",
-                      "url": "https://t.10jqka.com.cn/lgt/community/personal-homepage.html?user_code=1179giyc4jr06d6785e69e"
+                      "body": "重生之散户一哥主页出现新的或变化的动态内容，请查看主页。",
+                      "url": url
                   }
 
                   request = urllib.request.Request(
@@ -114,27 +83,25 @@ jobs:
                       method="POST"
                   )
 
-                  with urllib.request.urlopen(request, timeout=30) as r:
-                      print("Bark推送状态:", r.status)
-                      print(r.read().decode("utf-8", errors="ignore"))
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      print("Bark推送状态:", response.status)
+                      print(response.read().decode("utf-8", errors="replace"))
 
-                  with open(state_file, "w") as f:
-                      f.write(latest)
+                  with open(snapshot_file, "w", encoding="utf-8") as f:
+                      f.write(text)
 
-                  print("新动态已记录")
-
+                  print("已更新网页文字记录")
               else:
-                  print("没有新动态")
-
+                  print("网页文字没有变化，不发送通知")
           PY
 
-      - name: Save latest post ID
+      - name: Save webpage snapshot
         run: |
-          git add last_post_id.txt
+          git add last_snapshot.txt
           if ! git diff --cached --quiet; then
-            git config user.name "github-actions[bot]"
+            git config user.name "github-actions"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Update latest blogger post ID"
+            git commit -m "Update blogger webpage snapshot"
             git push
           else
             echo "没有需要保存的变化"
