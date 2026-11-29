@@ -21,64 +21,111 @@ jobs:
           python3 -m pip install playwright
           python3 -m playwright install chromium --with-deps
 
-      - name: Monitor blogger webpage text
+      - name: Monitor new non-pinned posts
         env:
           BARK_DEVICE_KEY: ${{ secrets.BARK_DEVICE_KEY }}
         run: |
           python3 - <<'PY'
           import os
+          import re
           import json
-          import hashlib
           import urllib.request
           from playwright.sync_api import sync_playwright
 
           url = "https://t.10jqka.com.cn/lgt/community/personal-homepage.html?user_code=1179giyc4jr06d6785e69e&client_userid=vB5Um&back_source=hyperlink&share_hxapp=isc&fontzoom=no"
 
-          print("正在打开博主主页...")
-
           with sync_playwright() as p:
               browser = p.chromium.launch(headless=True)
               page = browser.new_page()
               page.goto(url, wait_until="domcontentloaded", timeout=60000)
-              page.wait_for_timeout(8000)
+              page.wait_for_timeout(10000)
+
               text = page.locator("body").inner_text()
+
+              count_match = re.search(r"动态\s*(\d+)\s*条", text)
+              if not count_match:
+                  browser.close()
+                  raise Exception("未找到主页动态总数")
+
+              count = int(count_match.group(1))
+
+              # 从动态链接附近提取动态文字区块
+              posts = page.evaluate("""() => {
+                const anchors = [...document.querySelectorAll('a[href]')]
+                  .filter(a => a.href.includes('discussDetail'));
+
+                const results = [];
+                for (const a of anchors) {
+                  let node = a;
+                  let chosen = null;
+
+                  for (let i = 0; i < 6 && node; i++) {
+                    const t = (node.innerText || '').trim();
+                    if (t.length >= 40 && t.length <= 2500) {
+                      chosen = t;
+                      break;
+                    }
+                    node = node.parentElement;
+                  }
+
+                  if (chosen) results.push(chosen);
+                }
+
+                return [...new Set(results)];
+              }""")
+
               browser.close()
 
-          text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+          print("当前动态总数:", count)
+          print("读取到动态区块:", len(posts))
 
-          if not text:
-              raise Exception("网页没有读取到文字")
+          # 排除置顶内容
+          non_pinned = [
+              p for p in posts
+              if "置顶" not in p
+          ]
 
-          print("网页文字读取成功")
-          print(text[:1500])
+          print("非置顶区块数量:", len(non_pinned))
 
-          snapshot_file = "last_snapshot.txt"
+          state_file = "last_dynamic_count.txt"
 
-          if not os.path.exists(snapshot_file):
-              with open(snapshot_file, "w", encoding="utf-8") as f:
-                  f.write(text)
-              print("首次运行：已保存网页内容基准，不发送通知")
+          if not os.path.exists(state_file):
+              with open(state_file, "w") as f:
+                  f.write(str(count))
+              print("首次运行：建立动态数基准，不发送通知")
+
           else:
-              with open(snapshot_file, "r", encoding="utf-8") as f:
-                  old_text = f.read()
+              with open(state_file, "r") as f:
+                  old_count = int(f.read().strip())
 
-              if text != old_text:
-                  print("检测到网页文字发生变化")
+              print("上次动态总数:", old_count)
 
-                  key = os.environ.get("BARK_DEVICE_KEY", "")
+              if count > old_count:
+                  added = count - old_count
+                  print("新增动态数量:", added)
+
+                  if not non_pinned:
+                      raise Exception("动态总数增加，但未读取到非置顶动态正文")
+
+                  # 选择最新的非置顶动态
+                  selected = non_pinned[:added]
+
+                  key = os.environ.get("BARK_DEVICE_KEY")
                   if not key:
-                      raise Exception("没有配置BARK_DEVICE_KEY")
+                      raise Exception("BARK_DEVICE_KEY未设置")
+
+                  body = "\n\n---\n\n".join(selected)
 
                   payload = {
                       "device_key": key,
-                      "title": "同花顺博主更新提醒",
-                      "body": "重生之散户一哥主页出现新的或变化的动态内容，请查看主页。",
+                      "title": "重生之散户一哥新增动态",
+                      "body": body[:4000],
                       "url": url
                   }
 
                   request = urllib.request.Request(
                       "https://api.day.app/push",
-                      data=json.dumps(payload).encode("utf-8"),
+                      data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                       headers={"Content-Type": "application/json"},
                       method="POST"
                   )
@@ -87,21 +134,27 @@ jobs:
                       print("Bark推送状态:", response.status)
                       print(response.read().decode("utf-8", errors="replace"))
 
-                  with open(snapshot_file, "w", encoding="utf-8") as f:
-                      f.write(text)
+                  with open(state_file, "w") as f:
+                      f.write(str(count))
 
-                  print("已更新网页文字记录")
+                  print("已记录最新动态总数")
+
+              elif count == old_count:
+                  print("动态总数没有增加，不推送")
+
               else:
-                  print("网页文字没有变化，不发送通知")
+                  print("动态总数减少，重新记录基准")
+                  with open(state_file, "w") as f:
+                      f.write(str(count))
           PY
 
-      - name: Save webpage snapshot
+      - name: Save dynamic count
         run: |
-          git add last_snapshot.txt
+          git add last_dynamic_count.txt
           if ! git diff --cached --quiet; then
             git config user.name "github-actions"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git commit -m "Update blogger webpage snapshot"
+            git commit -m "Update blogger dynamic count"
             git push
           else
             echo "没有需要保存的变化"
